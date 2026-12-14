@@ -599,6 +599,11 @@ public class ChannelRepository implements CrudRepository<Channel, String> {
     }
   }
 
+  /**
+   * Builds the query for the search parameters. Every clause is a filter: the results are sorted by
+   * channel name, so a relevance score would be computed and never used, and Elasticsearch can
+   * cache a filter.
+   */
   private BuiltQuery getBuiltQuery(MultiValueMap<String, String> searchParameters) {
     BoolQuery.Builder boolQuery = new BoolQuery.Builder();
     int size = esService.getES_QUERY_SIZE();
@@ -635,7 +640,7 @@ public class ChannelRepository implements CrudRepository<Channel, String> {
         default:
           DisMaxQuery.Builder propertyQuery =
               calculatePropertiesQuery(parameter, valueSplitPattern, key, isNot);
-          boolQuery.must(propertyQuery.build()._toQuery());
+          boolQuery.filter(propertyQuery.build()._toQuery());
           break;
       }
     }
@@ -680,20 +685,20 @@ public class ChannelRepository implements CrudRepository<Channel, String> {
     BoolQuery bq;
     if (isNot) {
       if (pattern.trim().equals("*")) {
-        bq = BoolQuery.of(p -> p.must(getSingleValueQuery(PROPERTY_NAME_FIELD, key)));
+        bq = BoolQuery.of(p -> p.filter(getSingleValueQuery(PROPERTY_NAME_FIELD, key)));
       } else {
         bq =
             BoolQuery.of(
                 p ->
-                    p.must(getSingleValueQuery(PROPERTY_NAME_FIELD, key))
+                    p.filter(getSingleValueQuery(PROPERTY_NAME_FIELD, key))
                         .mustNot(getSingleValueQuery("properties.value", pattern.trim())));
       }
     } else {
       bq =
           BoolQuery.of(
               p ->
-                  p.must(getSingleValueQuery(PROPERTY_NAME_FIELD, key))
-                      .must(getSingleValueQuery("properties.value", pattern.trim())));
+                  p.filter(getSingleValueQuery(PROPERTY_NAME_FIELD, key))
+                      .filter(getSingleValueQuery("properties.value", pattern.trim())));
     }
     return bq;
   }
@@ -738,7 +743,7 @@ public class ChannelRepository implements CrudRepository<Channel, String> {
       if (isNot) {
         boolQuery.mustNot(tagQuery.build()._toQuery());
       } else {
-        boolQuery.must(tagQuery.build()._toQuery());
+        boolQuery.filter(tagQuery.build()._toQuery());
       }
     }
   }
@@ -752,7 +757,7 @@ public class ChannelRepository implements CrudRepository<Channel, String> {
       for (String pattern : value.split(valueSplitPattern)) {
         nameQuery.queries(getSingleValueQuery("name", pattern.trim()));
       }
-      boolQuery.must(nameQuery.build()._toQuery());
+      boolQuery.filter(nameQuery.build()._toQuery());
     }
   }
 
