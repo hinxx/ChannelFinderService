@@ -284,4 +284,78 @@ class ChannelQueryApiIT extends ApiTestBase {
     assertEquals(List.of(DEF_UPPER, GHI), names(tracked.json().get("channels")));
     assertEquals(5, tracked.json().get("count").asLong());
   }
+
+  // The index of these tests has the query subfields, so the next tests go through the term query
+  // on the lowercase subfield, the wildcard subfield and the exists query.
+
+  @Test
+  void exactNameMatchesInAnyCase() {
+    assertEquals(List.of(DEF_UPPER), query("~name=def:001"));
+    assertEquals(List.of(DEF_LOWER), query("~name=DEF:003"));
+    assertEquals(List.of(DEF_UPPER, MNO_2), query("~name=mno:002,DEF:001"));
+  }
+
+  @Test
+  void nameCanContainOrEndWithAPattern() {
+    assertEquals(List.of(MNO_1, MNO_2), query("~name=*o:00*"));
+    assertEquals(List.of(DEF_UPPER, MNO_1), query("~name=*:001"));
+    assertEquals(List.of(DEF_UPPER, DEF_LOWER), query("~name=?EF:00?"));
+    assertEquals(List.of(GHI), query("~name=g*:*L"));
+    assertEquals(List.of(), query("~name=*nothing*"));
+  }
+
+  @Test
+  void exactPropertyValueMatchesInAnyCase() {
+    assertEquals(List.of(DEF_UPPER, DEF_LOWER), query("area=SOUTH"));
+    assertEquals(List.of(DEF_UPPER, DEF_LOWER), query("AREA=south"));
+    assertEquals(List.of(MNO_1), query("area=north&pvstatus=active"));
+    // a channel without the property (GHI) does not match a negated value
+    assertEquals(List.of(DEF_UPPER, DEF_LOWER), query("area!=north"));
+  }
+
+  @Test
+  void starMatchesEveryChannelThatHasTheProperty() {
+    assertEquals(List.of(DEF_UPPER, MNO_1, MNO_2), query("pvStatus=*"));
+    assertEquals(List.of(GHI, DEF_LOWER), query("pvStatus!=*"));
+    assertEquals(List.of(MNO_1, MNO_2, DEF_LOWER), query("~tag=*"));
+  }
+
+  @Test
+  void countByPropertyGroupsEveryMatchingChannel() {
+    ApiClient.Response response = cf.get("/resources/channels/count/area");
+    assertEquals(200, response.status(), response.body());
+    assertEquals("area", response.json().get("property").asString());
+    assertEquals(5, response.json().get("channels").asLong());
+    assertEquals(4, response.json().get("withProperty").asLong());
+    assertEquals(0, response.json().get("other").asLong());
+    assertEquals(3, response.json().get("counts").size());
+    assertEquals(2, response.json().get("counts").get("north").asLong());
+    assertEquals(1, response.json().get("counts").get("South").asLong());
+    assertEquals(1, response.json().get("counts").get("south").asLong());
+  }
+
+  @Test
+  void countByPropertyAppliesTheQuery() {
+    ApiClient.Response response = cf.get("/resources/channels/count/pvStatus?~name=MNO*");
+    assertEquals(200, response.status(), response.body());
+    assertEquals(2, response.json().get("channels").asLong());
+    assertEquals(1, response.json().get("counts").get("Active").asLong());
+    assertEquals(1, response.json().get("counts").get("Inactive").asLong());
+
+    response = cf.get("/resources/channels/count/pvStatus?area=south");
+    assertEquals(2, response.json().get("channels").asLong());
+    assertEquals(1, response.json().get("withProperty").asLong());
+    assertEquals(1, response.json().get("counts").get("Active").asLong());
+  }
+
+  @Test
+  void countByPropertyLimitsTheNumberOfGroups() {
+    ApiClient.Response response = cf.get("/resources/channels/count/area?~size=1");
+    assertEquals(200, response.status(), response.body());
+    assertEquals(1, response.json().get("counts").size());
+    assertEquals(2, response.json().get("counts").get("north").asLong());
+    assertEquals(2, response.json().get("other").asLong());
+
+    assertEquals(400, cf.get("/resources/channels/count/area?~size=0").status());
+  }
 }

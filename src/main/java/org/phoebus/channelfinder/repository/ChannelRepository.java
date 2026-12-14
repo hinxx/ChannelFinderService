@@ -7,11 +7,16 @@ import co.elastic.clients.elasticsearch._types.FieldValue;
 import co.elastic.clients.elasticsearch._types.Refresh;
 import co.elastic.clients.elasticsearch._types.Result;
 import co.elastic.clients.elasticsearch._types.SortOptions;
+import co.elastic.clients.elasticsearch._types.aggregations.Aggregate;
+import co.elastic.clients.elasticsearch._types.aggregations.StringTermsAggregate;
+import co.elastic.clients.elasticsearch._types.aggregations.StringTermsBucket;
 import co.elastic.clients.elasticsearch._types.query_dsl.BoolQuery;
 import co.elastic.clients.elasticsearch._types.query_dsl.DisMaxQuery;
+import co.elastic.clients.elasticsearch._types.query_dsl.ExistsQuery;
 import co.elastic.clients.elasticsearch._types.query_dsl.IdsQuery;
 import co.elastic.clients.elasticsearch._types.query_dsl.NestedQuery;
 import co.elastic.clients.elasticsearch._types.query_dsl.Query;
+import co.elastic.clients.elasticsearch._types.query_dsl.TermQuery;
 import co.elastic.clients.elasticsearch._types.query_dsl.WildcardQuery;
 import co.elastic.clients.elasticsearch.core.BulkRequest;
 import co.elastic.clients.elasticsearch.core.BulkResponse;
@@ -26,6 +31,7 @@ import co.elastic.clients.elasticsearch.core.SearchRequest;
 import co.elastic.clients.elasticsearch.core.SearchResponse;
 import co.elastic.clients.elasticsearch.core.bulk.BulkResponseItem;
 import co.elastic.clients.elasticsearch.core.search.Hit;
+import co.elastic.clients.elasticsearch.indices.get_mapping.IndexMappingRecord;
 import co.elastic.clients.json.JsonData;
 import co.elastic.clients.json.jackson.JacksonJsonpMapper;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -36,6 +42,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -55,6 +62,7 @@ import org.phoebus.channelfinder.common.TextUtil;
 import org.phoebus.channelfinder.configuration.ElasticConfig;
 import org.phoebus.channelfinder.configuration.LegacyApiProperties;
 import org.phoebus.channelfinder.entity.Channel;
+import org.phoebus.channelfinder.entity.GroupCount;
 import org.phoebus.channelfinder.entity.Property;
 import org.phoebus.channelfinder.entity.Scroll;
 import org.phoebus.channelfinder.entity.SearchResult;
@@ -75,6 +83,7 @@ public class ChannelRepository implements CrudRepository<Channel, String> {
 
   private static final Logger logger = Logger.getLogger(ChannelRepository.class.getName());
   private static final String PROPERTY_NAME_FIELD = "properties.name";
+  private static final String PROPERTY_VALUE_FIELD = "properties.value";
 
   private final ElasticConfig esService;
   private final ElasticsearchClient client;
@@ -82,6 +91,25 @@ public class ChannelRepository implements CrudRepository<Channel, String> {
 
   @Value("${repository.chunk.size:10000}")
   private int chunkSize;
+
+  /** Suffix of the lowercase-normalised keyword subfields, used for patterns without a wildcard. */
+  static final String LOWERCASE_SUBFIELD = ".lc";
+
+  /** The n-gram backed {@code wildcard} subfield of the channel name. */
+  static final String NAME_WILDCARD_FIELD = "name.wc";
+
+  /** Value of {@code _meta.cf_query_fields} in a channel mapping that has the query subfields. */
+  static final int QUERY_FIELDS_VERSION = 1;
+
+  /**
+   * Whether to use the query subfields of the channel index: {@code auto} uses them when the
+   * mapping of the index says it has them ({@code _meta.cf_query_fields}), {@code true} and {@code
+   * false} force it.
+   */
+  @Value("${elasticsearch.channel.query_fields:auto}")
+  private String queryFieldsMode = "auto";
+
+  private volatile Boolean queryFieldsAvailable;
 
   public ChannelRepository(
       ElasticConfig esService,
@@ -619,14 +647,14 @@ public class ChannelRepository implements CrudRepository<Channel, String> {
         default:
           DisMaxQuery.Builder propertyQuery =
               calculatePropertiesQuery(parameter, valueSplitPattern, key, isNot);
-          boolQuery.must(propertyQuery.build()._toQuery());
+          boolQuery.filter(propertyQuery.build()._toQuery());
           break;
       }
     }
     return new BuiltQuery(boolQuery, size, from, searchAfter, trackTotalHits);
   }
 
-  private static DisMaxQuery.Builder calculatePropertiesQuery(
+  private DisMaxQuery.Builder calculatePropertiesQuery(
       Map.Entry<String, List<String>> parameter,
       String valueSplitPattern,
       String key,
@@ -660,24 +688,25 @@ public class ChannelRepository implements CrudRepository<Channel, String> {
     }
   }
 
-  private static BoolQuery calculatePropertyQuery(String key, boolean isNot, String pattern) {
+  private BoolQuery calculatePropertyQuery(String key, boolean isNot, String pattern) {
     BoolQuery bq;
+    Query nameQuery = getSingleValueQuery(PROPERTY_NAME_FIELD, key);
     if (isNot) {
       if (pattern.trim().equals("*")) {
-        bq = BoolQuery.of(p -> p.must(getSingleValueQuery(PROPERTY_NAME_FIELD, key)));
+        bq = BoolQuery.of(p -> p.filter(nameQuery));
       } else {
         bq =
             BoolQuery.of(
                 p ->
-                    p.must(getSingleValueQuery(PROPERTY_NAME_FIELD, key))
-                        .mustNot(getSingleValueQuery("properties.value", pattern.trim())));
+                    p.filter(nameQuery)
+                        .mustNot(getSingleValueQuery(PROPERTY_VALUE_FIELD, pattern.trim())));
       }
     } else {
       bq =
           BoolQuery.of(
               p ->
-                  p.must(getSingleValueQuery(PROPERTY_NAME_FIELD, key))
-                      .must(getSingleValueQuery("properties.value", pattern.trim())));
+                  p.filter(nameQuery)
+                      .filter(getSingleValueQuery(PROPERTY_VALUE_FIELD, pattern.trim())));
     }
     return bq;
   }
@@ -706,7 +735,7 @@ public class ChannelRepository implements CrudRepository<Channel, String> {
     return size;
   }
 
-  private static void addTagsQuery(
+  private void addTagsQuery(
       Map.Entry<String, List<String>> parameter,
       String valueSplitPattern,
       boolean isNot,
@@ -722,12 +751,12 @@ public class ChannelRepository implements CrudRepository<Channel, String> {
       if (isNot) {
         boolQuery.mustNot(tagQuery.build()._toQuery());
       } else {
-        boolQuery.must(tagQuery.build()._toQuery());
+        boolQuery.filter(tagQuery.build()._toQuery());
       }
     }
   }
 
-  private static void addNameQuery(
+  private void addNameQuery(
       Map.Entry<String, List<String>> parameter,
       String valueSplitPattern,
       BoolQuery.Builder boolQuery) {
@@ -736,12 +765,168 @@ public class ChannelRepository implements CrudRepository<Channel, String> {
       for (String pattern : value.split(valueSplitPattern)) {
         nameQuery.queries(getSingleValueQuery("name", pattern.trim()));
       }
-      boolQuery.must(nameQuery.build()._toQuery());
+      boolQuery.filter(nameQuery.build()._toQuery());
     }
   }
 
-  private static Query getSingleValueQuery(String name, String pattern) {
-    return WildcardQuery.of(w -> w.field(name).caseInsensitive(true).value(pattern))._toQuery();
+  /**
+   * The query for one pattern on one field. All of them match the same documents as a
+   * case-insensitive wildcard query on the keyword field; they differ in what they cost.
+   *
+   * <ul>
+   *   <li>Only {@code *}: an exists query, instead of visiting every term of the field.
+   *   <li>No wildcard: a term query on the lowercase subfield (needs the query subfields).
+   *   <li>A channel name pattern that is not a plain prefix: the {@code wildcard} subfield, which
+   *       finds candidates through n-grams instead of walking the whole term dictionary (needs the
+   *       query subfields).
+   *   <li>Everything else: the wildcard query on the keyword field, as before.
+   * </ul>
+   */
+  Query getSingleValueQuery(String field, String pattern) {
+    if (!pattern.isEmpty() && pattern.chars().allMatch(c -> c == '*')) {
+      return ExistsQuery.of(e -> e.field(field))._toQuery();
+    }
+    if (useQueryFields() && pattern.indexOf('\\') < 0) {
+      boolean hasWildcard = pattern.indexOf('*') >= 0 || pattern.indexOf('?') >= 0;
+      if (!hasWildcard) {
+        return TermQuery.of(t -> t.field(field + LOWERCASE_SUBFIELD).value(pattern))._toQuery();
+      }
+      if ("name".equals(field) && !isPrefixPattern(pattern)) {
+        return wildcardQuery(NAME_WILDCARD_FIELD, pattern);
+      }
+    }
+    return wildcardQuery(field, pattern);
+  }
+
+  private static Query wildcardQuery(String field, String pattern) {
+    return WildcardQuery.of(w -> w.field(field).caseInsensitive(true).value(pattern))._toQuery();
+  }
+
+  /** {@code abc*}: the keyword field answers this from one range of its term dictionary. */
+  private static boolean isPrefixPattern(String pattern) {
+    int firstWildcard = Math.min(indexOrEnd(pattern, '*'), indexOrEnd(pattern, '?'));
+    return firstWildcard > 0
+        && pattern.indexOf('?') < 0
+        && pattern.substring(firstWildcard).chars().allMatch(c -> c == '*');
+  }
+
+  private static int indexOrEnd(String pattern, char c) {
+    int index = pattern.indexOf(c);
+    return index < 0 ? pattern.length() : index;
+  }
+
+  private boolean useQueryFields() {
+    if ("true".equalsIgnoreCase(queryFieldsMode)) {
+      return true;
+    }
+    if ("false".equalsIgnoreCase(queryFieldsMode)) {
+      return false;
+    }
+    Boolean available = queryFieldsAvailable;
+    if (available == null) {
+      available = readQueryFieldsAvailable();
+      queryFieldsAvailable = available;
+    }
+    return available;
+  }
+
+  /** The mapping of an index cannot lose fields, so one look at it is enough. */
+  private boolean readQueryFieldsAvailable() {
+    String index = esService.getES_CHANNEL_INDEX();
+    try {
+      for (IndexMappingRecord mapping :
+          client.indices().getMapping(g -> g.index(index)).result().values()) {
+        JsonData version = mapping.mappings().meta().get("cf_query_fields");
+        if (version == null || version.to(Integer.class) < QUERY_FIELDS_VERSION) {
+          logger.log(
+              Level.INFO,
+              () ->
+                  MessageFormat.format(
+                      "Index {0} has no query subfields; every pattern is a wildcard query on the keyword fields",
+                      index));
+          return false;
+        }
+      }
+      logger.log(
+          Level.INFO, () -> MessageFormat.format("Index {0} has the query subfields", index));
+      return true;
+    } catch (IOException | RuntimeException e) {
+      logger.log(Level.WARNING, "Could not read the mapping of index " + index, e);
+      return false;
+    }
+  }
+
+  /**
+   * Count the channels that match a query, grouped by the value of one property.
+   *
+   * @param propertyName the property to group by (exact name)
+   * @param searchParameters channel search parameters; {@code ~size} is the number of groups
+   * @return the number of matching channels for each value of the property, largest group first
+   */
+  public GroupCount countByPropertyValue(
+      String propertyName, MultiValueMap<String, String> searchParameters) {
+    BuiltQuery builtQuery = getBuiltQuery(searchParameters);
+    int groups =
+        searchParameters.containsKey("~size")
+            ? builtQuery.size
+            : esService.getES_MAX_RESULT_WINDOW_SIZE();
+    if (groups < 1 || groups > esService.getES_MAX_RESULT_WINDOW_SIZE()) {
+      throw new ChannelValidationException(
+          MessageFormat.format(
+              TextUtil.COUNT_FAILED_CAUSE,
+              searchParameters,
+              "~size must be between 1 and " + esService.getES_MAX_RESULT_WINDOW_SIZE()));
+    }
+    try {
+      SearchResponse<Void> response =
+          client.search(
+              b ->
+                  b.index(esService.getES_CHANNEL_INDEX())
+                      .query(builtQuery.boolQuery.build()._toQuery())
+                      .size(0)
+                      .trackTotalHits(t -> t.enabled(true))
+                      .aggregations(
+                          "properties",
+                          a ->
+                              a.nested(n -> n.path("properties"))
+                                  .aggregations(
+                                      "property",
+                                      f ->
+                                          f.filter(
+                                                  q ->
+                                                      q.term(
+                                                          t ->
+                                                              t.field(PROPERTY_NAME_FIELD)
+                                                                  .value(propertyName)))
+                                              .aggregations(
+                                                  "values",
+                                                  v ->
+                                                      v.terms(
+                                                          t ->
+                                                              t.field(PROPERTY_VALUE_FIELD)
+                                                                  .size(groups))))),
+              Void.class);
+      Aggregate property =
+          response.aggregations().get("properties").nested().aggregations().get("property");
+      StringTermsAggregate values = property.filter().aggregations().get("values").sterms();
+      Map<String, Long> counts = new LinkedHashMap<>();
+      for (StringTermsBucket bucket : values.buckets().array()) {
+        counts.put(bucket.key().stringValue(), bucket.docCount());
+      }
+      long total = response.hits().total() == null ? 0 : response.hits().total().value();
+      Long other = values.sumOtherDocCount();
+      return new GroupCount(
+          propertyName,
+          total,
+          property.filter().docCount(),
+          other == null ? 0 : other,
+          counts);
+    } catch (ElasticsearchException | IOException e) {
+      String message =
+          MessageFormat.format(TextUtil.COUNT_FAILED_CAUSE, searchParameters, e.getMessage());
+      logger.log(Level.SEVERE, message, e);
+      throw new RepositoryException(message, e);
+    }
   }
 
   private record BuiltQuery(
